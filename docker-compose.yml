@@ -1,0 +1,184 @@
+version: '3.8'
+
+# =============================================================================
+# TRANSACTIONAL OUTBOX PATTERN - DOCKER COMPOSE
+# =============================================================================
+# Este arquivo orquestra todos os serviços necessários para demonstrar o padrão
+# Transactional Outbox com destinos SNS e Kafka.
+#
+# Uso:
+#   docker-compose up -d          # Subir todos os serviços
+#   docker-compose logs -f        # Ver logs
+#   docker-compose down           # Parar todos os serviços
+# =============================================================================
+
+services:
+  # ==========================================
+  # DATABASE - PostgreSQL
+  # ==========================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: outbox-postgres
+    environment:
+      POSTGRES_USER: outbox_user
+      POSTGRES_PASSWORD: outbox_pass
+      POSTGRES_DB: outbox_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U outbox_user -d outbox_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - outbox-network
+    restart: unless-stopped
+
+  # ==========================================
+  # KAFKA - Zookeeper + Broker
+  # ==========================================
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: outbox-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    networks:
+      - outbox-network
+    restart: unless-stopped
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: outbox-kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 168
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    networks:
+      - outbox-network
+    restart: unless-stopped
+
+  # Kafka UI para visualização
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: outbox-kafka-ui
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: outbox-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    networks:
+      - outbox-network
+    restart: unless-stopped
+
+  # ==========================================
+  # LOCALSTACK - AWS SNS/SQS Local
+  # ==========================================
+  localstack:
+    image: localstack/localstack:3.0
+    container_name: outbox-localstack
+    ports:
+      - "4566:4566"
+    environment:
+      SERVICES: sns,sqs
+      DEBUG: 0
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    volumes:
+      - localstack_data:/var/lib/localstack
+      - ./scripts/init-localstack.sh:/etc/localstack/init/ready.d/init-localstack.sh
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - outbox-network
+    restart: unless-stopped
+
+  # ==========================================
+  # API - Aplicação de Teste
+  # ==========================================
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: outbox-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql://outbox_user:outbox_pass@postgres:5432/outbox_db
+      NODE_ENV: production
+    networks:
+      - outbox-network
+    restart: unless-stopped
+
+  # ==========================================
+  # RELAY - Publisher para SNS e Kafka
+  # ==========================================
+  relay:
+    build:
+      context: ./relay
+      dockerfile: Dockerfile
+    container_name: outbox-relay
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://outbox_user:outbox_pass@postgres:5432/outbox_db
+      KAFKA_BROKERS: kafka:29092
+      KAFKA_TOPIC_1: user-events
+      KAFKA_TOPIC_2: audit-events
+      AWS_ENDPOINT: http://localstack:4566
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SNS_TOPIC_ARN: arn:aws:sns:us-east-1:000000000000:outbox-notifications
+      POLL_INTERVAL_MS: 1000
+      BATCH_SIZE: 100
+      MAX_RETRIES: 5
+    networks:
+      - outbox-network
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    driver: local
+  localstack_data:
+    driver: local
+
+networks:
+  outbox-network:
+    driver: bridge

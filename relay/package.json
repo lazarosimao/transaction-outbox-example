@@ -1,0 +1,15 @@
+{
+  "name": "outbox-relay",
+  "version": "1.0.0",
+  "description": "Relay/Publisher para processar eventos do Outbox e enviar para SNS e Kafka",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js"
+  },
+  "dependencies": {
+    "@aws-sdk/client-sns": "^3.450.0",
+    "kafkajs": "^2.2.4",
+    "pg": "^8.11.3"
+  }
+}
